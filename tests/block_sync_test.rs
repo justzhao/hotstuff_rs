@@ -2,7 +2,7 @@ use std::{thread, time::Duration};
 
 use rand_core::OsRng;
 
-use hotstuff_rs::types::{
+use hotstuff_block_rs::types::{
     crypto_primitives::SigningKey, data_types::Power, update_sets::ValidatorSetUpdates,
 };
 

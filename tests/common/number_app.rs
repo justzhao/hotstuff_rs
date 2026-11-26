@@ -7,7 +7,7 @@ use std::{
 };
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use hotstuff_rs::{
+use hotstuff_block_rs::{
     app::{
         App, ProduceBlockRequest, ProduceBlockResponse, ValidateBlockRequest, ValidateBlockResponse,
     },

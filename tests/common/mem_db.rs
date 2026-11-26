@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use hotstuff_rs::block_tree::pluggables::{KVGet, KVStore, WriteBatch};
+use hotstuff_block_rs::block_tree::pluggables::{KVGet, KVStore, WriteBatch};
 
 /// An in-memory implementation of [`KVStore`].
 #[derive(Clone)]

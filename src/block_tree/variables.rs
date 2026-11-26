@@ -76,7 +76,7 @@
 //!
 //! ```
 //! # use borsh::ser::BorshSerialize;
-//! # use hotstuff_rs::{
+//! # use hotstuff_block_rs::{
 //! #     types::{
 //! #         data_types::{BlockHeight, CryptoHash, Data},
 //! #         block::Block,

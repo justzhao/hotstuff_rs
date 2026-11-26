@@ -1,8 +1,9 @@
 [package]
-name = "hotstuff_rs"
+name = "hotstuff_block_rs"
 version = "0.4.0"
 description = "A performant implementation of the HotStuff consensus algorithm in Rust."
 homepage = "https://parallelchain.io"
+# Local fork / working name: hotstuff_block_rs
 repository = "https://github.com/parallelchain-io/hotstuff_rs"
 readme = "README.md"
 edition = "2021"

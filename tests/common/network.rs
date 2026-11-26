@@ -9,7 +9,7 @@ use std::{
 };
 
 use ed25519_dalek::VerifyingKey;
-use hotstuff_rs::{
+use hotstuff_block_rs::{
     networking::{messages::Message, network::Network},
     types::{update_sets::ValidatorSetUpdates, validator_set::ValidatorSet},
 };

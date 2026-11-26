@@ -7,7 +7,7 @@ use std::{
 
 use borsh::BorshDeserialize;
 use ed25519_dalek::SigningKey;
-use hotstuff_rs::{
+use hotstuff_block_rs::{
     events::{
         CommitBlockEvent, InsertBlockEvent, PhaseVoteEvent, ReceiveProposalEvent,
         UpdateHighestPCEvent,
