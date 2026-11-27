@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "hotstuff-node"]
+resolver = "2"
 [package]
 name = "hotstuff_block_rs"
 version = "0.4.0"
