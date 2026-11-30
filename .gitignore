@@ -4,3 +4,10 @@
 *target
 *Cargo.lock
 .vscode/*
+
+# Local planning, node secrets, runtime data, and local configurations
+/docs/real_node_plan.md
+/keys/
+/data/
+/node0.toml
+/recovery.toml
