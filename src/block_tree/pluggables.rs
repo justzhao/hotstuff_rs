@@ -149,15 +149,21 @@ pub trait KVGet {
         match data_len {
             None => Ok(None),
             Some(len) => {
-                let mut data = (0..len.int()).map(|i| self.block_datum(block, i));
-                if let None = data.find(|datum| datum.is_none()) {
-                    Ok(Some(Data::new(data.map(|datum| datum.unwrap()).collect())))
-                } else {
+                // Collect first. `Iterator::find` consumes the iterator, so a later
+                // `collect` on the same iterator would see an empty sequence when
+                // every datum is present.
+                let parts: Vec<Option<Datum>> =
+                    (0..len.int()).map(|i| self.block_datum(block, i)).collect();
+                if parts.iter().any(|datum| datum.is_none()) {
                     Err(KVGetError::ValueExpectedButNotFound {
                         key: Key::BlockData {
                             block: block.clone(),
                         },
                     })
+                } else {
+                    Ok(Some(Data::new(
+                        parts.into_iter().map(|datum| datum.unwrap()).collect(),
+                    )))
                 }
             }
         }
