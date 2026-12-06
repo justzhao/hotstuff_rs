@@ -1,5 +1,7 @@
 mod config;
 mod storage; 
+mod network;
+mod number_app;
 
 use config::Config;
 use storage::RocksStore;
@@ -7,16 +9,24 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
+use number_app::NumberApp;
 
 
 use hotstuff_block_rs::types::validator_set::{
     ValidatorSet,
     ValidatorSetState,
 };
+use hotstuff_block_rs::networking::messages::Message;
 
 use ed25519_dalek::VerifyingKey;
 use hotstuff_block_rs::{
+    events::CommitBlockEvent,
+    replica::{Configuration, ReplicaSpec},
+    types::data_types::{BufferSize, ChainID, EpochLength},
     block_tree::pluggables::KVGet,
     types::{
         data_types::Power,
@@ -58,8 +68,8 @@ enum Commands {
     },
 }
 
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async  fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Hello, block chain world!");
     let cli = Cli::parse();
 
@@ -114,12 +124,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Run { config: path } => {
             let config = Config::load(&path)?;
 
+            let consensus_chain_id = match config.chain_id.as_str() {
+                "local-test" => ChainID::new(1),
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("未配置链 {other} 对应的共识 ChainID"),
+                    )
+                    .into());
+                }
+            };
+
             let signing_key = load_signing_key(&config.keypair_path)?;
 
             println!(
                 "节点公钥：{}",
                 STANDARD.encode(signing_key.verifying_key().to_bytes())
             );
+
+
+            let identity = network::identity_from_signing_key(&signing_key)?;
+            let local_peer_id = identity.public().to_peer_id();
+
+            println!("本机 PeerId：{local_peer_id}");
 
 
             let peer_addresses= build_peer_addresses(&config)?;
@@ -132,10 +159,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     address
                 );
             }
-
-
-
-
             let validators = build_validator_set(&config)?;
         
             let store = RocksStore::open(&config.data_dir)?;
@@ -213,13 +236,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("已打开现有区块树，跳过初始化");
             }
 
-            // 仅供手动测试崩溃恢复。
-            if std::env::var_os("HOTSTUFF_RECOVERY_TEST").is_some() {
-                println!("恢复测试：进程保持运行，可以从另一个终端强制终止");
-                loop {
-                    std::thread::park();
-                }
-            }
+            let listen: SocketAddr = config.listen.parse()?;
+            let (handle, runner) = network::prepare(identity, listen, peer_addresses);
+
+            let tx_queue = Arc::new(Mutex::new(Vec::new()));
+            let app = NumberApp::new(tx_queue.clone());
+
+            let configuration = Configuration::builder()
+                .me(signing_key)
+                .chain_id(consensus_chain_id)
+                .block_sync_request_limit(10)
+                .block_sync_server_advertise_time(Duration::from_secs(10))
+                .block_sync_response_timeout(Duration::from_secs(3))
+                .block_sync_blacklist_expiry_time(Duration::from_secs(10))
+                .block_sync_trigger_min_view_difference(2)
+                .block_sync_trigger_timeout(Duration::from_secs(60))
+                .progress_msg_buffer_capacity(BufferSize::new(1024 * 1024))
+                .epoch_length(EpochLength::new(50))
+                .max_view_time(Duration::from_secs(2))
+                .log_events(false)
+                .build();
+
+            let replica = ReplicaSpec::builder()
+                .app(app)
+                .network(handle)
+                .kv_store(store)
+                .configuration(configuration)
+                .on_commit_block(|event: &CommitBlockEvent| {
+                    println!("已提交区块：{}", STANDARD.encode(event.block.bytes()));
+                })
+                .build()
+                .start();
+
+            let network_result = runner.run().await;
+            drop(replica);
+            network_result?;
         }
     }
     Ok(())
