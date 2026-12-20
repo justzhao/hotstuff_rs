@@ -149,16 +149,22 @@ pub trait KVGet {
         match data_len {
             None => Ok(None),
             Some(len) => {
-                let mut data = (0..len.int()).map(|i| self.block_datum(block, i));
-                if let None = data.find(|datum| datum.is_none()) {
-                    Ok(Some(Data::new(data.map(|datum| datum.unwrap()).collect())))
-                } else {
-                    Err(KVGetError::ValueExpectedButNotFound {
-                        key: Key::BlockData {
-                            block: block.clone(),
-                        },
-                    })
-                }
+                let parts: Vec<Option<Datum>> = (0..len.int())
+                .map(|i| self.block_datum(block, i))
+                .collect();
+            if parts.iter().any(|datum| datum.is_none()) {
+                // 发现缺段 → 报错
+                Err(KVGetError::ValueExpectedButNotFound {
+                    key: Key::BlockData {
+                        block: block.clone(),
+                    },
+                })
+            } else {
+                // 段齐全 → 拆 Option，拼成 Data
+                Ok(Some(Data::new(
+                    parts.into_iter().map(|datum| datum.unwrap()).collect(),
+                )))
+            }
             }
         }
     }

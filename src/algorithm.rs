@@ -13,6 +13,7 @@ use std::{
 
 use ed25519_dalek::VerifyingKey;
 
+
 use crate::{
     app::App,
     block_sync::{
@@ -25,7 +26,7 @@ use crate::{
     networking::{
         messages::ProgressMessage,
         network::{Network, ValidatorSetUpdateHandle},
-        receiving::{BlockSyncClientStub, ProgressMessageReceiveError, ProgressMessageStub},
+        receiving::{BlockSyncClientStub, ProgressMessageReceiveError, ProgressMessageStub,AlgorithmInput},
         sending::SenderHandle,
     },
     pacemaker::implementation::{Pacemaker, PacemakerConfiguration},
@@ -56,14 +57,13 @@ impl<N: Network + 'static, K: KVStore, A: App<K> + 'static> Algorithm<N, K, A> {
         block_tree: BlockTreeSingleton<K>,
         app: A,
         network: N,
-        progress_msg_receiver: Receiver<(VerifyingKey, ProgressMessage)>,
+        progress_msg_receiver: Receiver<(VerifyingKey, AlgorithmInput)>,
         progress_msg_buffer_capacity: BufferSize,
-        block_sync_response_receiver: Receiver<(VerifyingKey, BlockSyncResponse)>,
         shutdown_signal: Receiver<()>,
         event_publisher: Option<Sender<Event>>,
     ) -> Self {
         let pm_stub = ProgressMessageStub::new(progress_msg_receiver, progress_msg_buffer_capacity);
-        let block_sync_client_stub = BlockSyncClientStub::new(block_sync_response_receiver);
+     
         let msg_sender: SenderHandle<N> = SenderHandle::new(network.clone());
         let validator_set_update_handle = ValidatorSetUpdateHandle::new(network);
 
@@ -101,9 +101,9 @@ impl<N: Network + 'static, K: KVStore, A: App<K> + 'static> Algorithm<N, K, A> {
             event_publisher.clone(),
         );
 
+     
         let block_sync_client = BlockSyncClient::new(
             block_sync_client_config,
-            block_sync_client_stub,
             msg_sender,
             validator_set_update_handle,
             event_publisher.clone(),
@@ -153,12 +153,14 @@ impl<N: Network + 'static, K: KVStore, A: App<K> + 'static> Algorithm<N, K, A> {
                     .expect("HotStuff failure!")
             }
 
+            let wait_until = self.block_sync_client.wait_until(view_info.deadline);
+
+           
+
             // 5. Poll the network for incoming messages.
-            match self
-                .pm_stub
-                .recv(self.chain_id, view_info.view, view_info.deadline)
-            {
-                Ok((origin, msg)) => match msg {
+            match self.pm_stub.recv(self.chain_id, view_info.view, wait_until) {
+
+                Ok((origin, AlgorithmInput::Progress(msg)))=> match msg {
                     ProgressMessage::HotStuffMessage(msg) => self
                         .hotstuff
                         .on_receive_msg(msg, &origin, &mut self.block_tree, &mut self.app)
@@ -169,9 +171,14 @@ impl<N: Network + 'static, K: KVStore, A: App<K> + 'static> Algorithm<N, K, A> {
                         .expect("Pacemaker failure!"),
                     ProgressMessage::BlockSyncAdvertiseMessage(msg) => self
                         .block_sync_client
-                        .on_receive_msg(msg, &origin, &mut self.block_tree, &mut self.app)
+                        .on_receive_msg(msg, &origin, &mut self.block_tree)
                         .expect("Block Sync Client failure!"),
                 },
+                Ok((origin, AlgorithmInput::SyncResponse(response))) => {
+                    self.block_sync_client
+                        .on_sync_response(&origin, response, &mut self.block_tree)
+                        .expect("Block Sync Client failure!");
+                }
                 Err(ProgressMessageReceiveError::Disconnected) => {
                     panic!("The poller has disconnected!")
                 }

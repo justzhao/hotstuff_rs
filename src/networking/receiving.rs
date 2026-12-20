@@ -20,6 +20,11 @@ use super::{
     network::Network,
 };
 
+pub(crate) enum AlgorithmInput {
+    Progress(ProgressMessage),
+    SyncResponse(BlockSyncResponse),
+}
+
 /// Spawn the poller thread, which polls the [`Network`] for messages and distributes them into receiver
 /// handles.
 ///
@@ -28,53 +33,50 @@ use super::{
 /// 2. Block sync requests (processed by [`BlockSyncServer`][crate::block_sync::server::BlockSyncServer]),
 ///    and
 /// 3. Block sync responses (processed by [`BlockSyncClient`][crate::block_sync::client::BlockSyncClient]).
+
+
 pub(crate) fn start_polling<N: Network + 'static>(
     mut network: N,
     shutdown_signal: Receiver<()>,
 ) -> (
     JoinHandle<()>,
-    Receiver<(VerifyingKey, ProgressMessage)>,
+    Receiver<(VerifyingKey, AlgorithmInput)>,
     Receiver<(VerifyingKey, BlockSyncRequest)>,
-    Receiver<(VerifyingKey, BlockSyncResponse)>,
 ) {
-    let (to_progress_msg_receiver, progress_msg_receiver) = mpsc::channel();
-    let (to_sync_request_receiver, sync_request_receiver) = mpsc::channel();
-    let (to_sync_response_receiver, sync_response_receiver) = mpsc::channel();
+    let (algorithm_tx, algorithm_rx) = mpsc::channel();
+    let (sync_request_tx, sync_request_rx) = mpsc::channel();
 
     let poller_thread = thread::spawn(move || loop {
         match shutdown_signal.try_recv() {
             Ok(()) => return,
-            Err(TryRecvError::Empty) => (),
+            Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 panic!("Poller thread disconnected from main thread")
             }
         }
 
-        if let Some((origin, msg)) = network.recv() {
-            match msg {
-                Message::ProgressMessage(p_msg) => {
-                    let _ = to_progress_msg_receiver.send((origin, p_msg));
-                }
-                Message::BlockSyncMessage(s_msg) => match s_msg {
-                    BlockSyncMessage::BlockSyncRequest(s_req) => {
-                        let _ = to_sync_request_receiver.send((origin, s_req));
-                    }
-                    BlockSyncMessage::BlockSyncResponse(s_res) => {
-                        let _ = to_sync_response_receiver.send((origin, s_res));
-                    }
-                },
+        let Some((origin, msg)) = network.recv() else {
+            thread::yield_now();
+            continue;
+        };
+
+        match msg {
+            Message::ProgressMessage(msg) => {
+                let _ = algorithm_tx.send((origin, AlgorithmInput::Progress(msg)));
             }
-        } else {
-            thread::yield_now()
+            Message::BlockSyncMessage(BlockSyncMessage::BlockSyncResponse(response)) => {
+                let _ = algorithm_tx.send((origin, AlgorithmInput::SyncResponse(response)));
+            }
+            Message::BlockSyncMessage(BlockSyncMessage::BlockSyncRequest(request)) => {
+                let _ = sync_request_tx.send((origin, request));
+            }
         }
     });
-    (
-        poller_thread,
-        progress_msg_receiver,
-        sync_request_receiver,
-        sync_response_receiver,
-    )
+
+    (poller_thread, algorithm_rx, sync_request_rx)
 }
+
+
 
 /// A receiving end for [`ProgressMessage`](ProgressMessage)s.
 ///
@@ -112,14 +114,14 @@ pub(crate) fn start_polling<N: Network + 'static>(
 /// [`new`](Self::new), some future-viewed messages might be removed from the buffer to make space for
 /// the new message. The logic for removing future-viewed messages removes highest-viewed messages first.
 pub(crate) struct ProgressMessageStub {
-    receiver: Receiver<(VerifyingKey, ProgressMessage)>,
+    receiver: Receiver<(VerifyingKey, AlgorithmInput)>,
     msg_buffer: ProgressMessageBuffer,
 }
 
 impl ProgressMessageStub {
     /// Create a fresh [ProgressMessageStub] with a given receiver end and buffer capacity.
     pub(crate) fn new(
-        receiver: Receiver<(VerifyingKey, ProgressMessage)>,
+        receiver: Receiver<(VerifyingKey, AlgorithmInput)>,
         msg_buffer_capacity: BufferSize,
     ) -> ProgressMessageStub {
         let msg_buffer: ProgressMessageBuffer = ProgressMessageBuffer::new(msg_buffer_capacity);
@@ -137,71 +139,74 @@ impl ProgressMessageStub {
         &mut self,
         chain_id: ChainID,
         cur_view: ViewNumber,
-        deadline: Instant,
-    ) -> Result<(VerifyingKey, ProgressMessage), ProgressMessageReceiveError> {
-        // Clear buffer of messages with views lower than the current one.
+        wait_until: Option<Instant>,
+    ) -> Result<(VerifyingKey, AlgorithmInput), ProgressMessageReceiveError> {
         self.msg_buffer.remove_expired_msgs(cur_view);
-
-        // Try to get buffered messages for the current view.
+    
         if let Some((sender, msg)) = self.msg_buffer.get_msg(&cur_view) {
-            return Ok((sender, msg));
+            return Ok((sender, AlgorithmInput::Progress(msg)));
         }
-
-        // Try to get messages from the poller.
-        while Instant::now() < deadline {
-            match self.receiver.recv_timeout(deadline - Instant::now()) {
-                Ok((sender, msg)) => {
-                    if msg.chain_id() != chain_id {
-                        continue;
+    
+        loop {
+            let (sender, input) = match wait_until {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ProgressMessageReceiveError::Timeout);
                     }
-
-                    // If the message is for a future view then cache it.
-                    //
-                    // Note:
-                    // If `msg` is a Pacemaker Message and `msg.view > cur_view`, then we will cache the message *and*
-                    // return it. This is to give the message two opportunities to be processed: 1. When the message is
-                    // first received, and 2. When the replica is in `msg.view` and therefore caught up with the validator
-                    // set.
-                    //
-                    // This behavior is not absolutely necessary, but helps with liveness.
-                    if msg.view().is_some_and(|view| view > cur_view) {
-                        match msg.clone() {
-                            ProgressMessage::HotStuffMessage(msg) => {
-                                self.msg_buffer.insert(msg, sender);
-                            }
-                            ProgressMessage::PacemakerMessage(msg) => {
-                                self.msg_buffer.insert(msg, sender);
-                            }
-                            ProgressMessage::BlockSyncAdvertiseMessage(_) => (),
+    
+                    self.receiver.recv_timeout(deadline - now).map_err(|err| {
+                        match err {
+                            RecvTimeoutError::Timeout => ProgressMessageReceiveError::Timeout,
+                            RecvTimeoutError::Disconnected => ProgressMessageReceiveError::Disconnected,
                         }
-                    }
-
-                    // Return the message if either:
-                    // 1. It is a HotStuff message for the current view, or
-                    // 2. If it is a Pacemaker message for the current view or a future view, or
-                    // 3. If it is a BlockSyncAdvertise message.
-                    let return_msg = match &msg {
-                        ProgressMessage::HotStuffMessage(hotstuff_msg) => {
-                            hotstuff_msg.view() == cur_view
+                    })?
+                }
+                None => {
+                    self.receiver.try_recv().map_err(|err| match err {
+                        TryRecvError::Empty => ProgressMessageReceiveError::Timeout,
+                        TryRecvError::Disconnected => ProgressMessageReceiveError::Disconnected,
+                    })?
+                }
+            };
+    
+            let msg = match input {
+                AlgorithmInput::SyncResponse(response) => {
+                    return Ok((sender, AlgorithmInput::SyncResponse(response)));
+                }
+                AlgorithmInput::Progress(msg) => msg,
+            };
+    
+            if msg.chain_id() == chain_id {
+                if msg.view().is_some_and(|view| view > cur_view) {
+                    match &msg {
+                        ProgressMessage::HotStuffMessage(msg) => {
+                            self.msg_buffer.insert(msg.clone(), sender);
                         }
-                        ProgressMessage::PacemakerMessage(pacemaker_msg) => {
-                            pacemaker_msg.view() >= cur_view
+                        ProgressMessage::PacemakerMessage(msg) => {
+                            self.msg_buffer.insert(msg.clone(), sender);
                         }
-                        ProgressMessage::BlockSyncAdvertiseMessage(_) => true,
-                    };
-
-                    if return_msg {
-                        return Ok((sender, msg));
+                        ProgressMessage::BlockSyncAdvertiseMessage(_) => {}
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => thread::yield_now(),
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(ProgressMessageReceiveError::Disconnected)
+    
+                let ready = match &msg {
+                    ProgressMessage::HotStuffMessage(msg) => msg.view() == cur_view,
+                    ProgressMessage::PacemakerMessage(msg) => msg.view() >= cur_view,
+                    ProgressMessage::BlockSyncAdvertiseMessage(_) => true,
+                };
+    
+                if ready {
+                    return Ok((sender, AlgorithmInput::Progress(msg)));
                 }
             }
+    
+            // 快速检查模式下，每轮最多从通道取一条。
+            // 即使刚取到的消息需要缓存或丢弃，也把执行机会交回主循环。
+            if wait_until.is_none() {
+                return Err(ProgressMessageReceiveError::Timeout);
+            }
         }
-
-        Err(ProgressMessageReceiveError::Timeout)
     }
 }
 

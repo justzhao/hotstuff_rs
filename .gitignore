@@ -9,5 +9,6 @@
 /docs/real_node_plan.md
 /keys/
 /data/
+/logs/
 /node0.toml
 /recovery.toml

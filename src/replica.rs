@@ -455,8 +455,9 @@ impl<K: KVStore, A: App<K> + 'static, N: Network + 'static> ReplicaSpec<K, A, N>
             self.configuration.into();
 
         let (poller_shutdown, poller_shutdown_receiver) = mpsc::channel();
-        let (poller, progress_msgs, block_sync_requests, block_sync_responses) =
-            start_polling(self.network.clone(), poller_shutdown_receiver);
+        
+        let (poller, progress_msgs, block_sync_requests) =
+            start_polling(self.network.clone(), poller_shutdown_receiver);    
 
         let event_handlers = EventHandlers::new(
             log_events,
@@ -517,7 +518,6 @@ impl<K: KVStore, A: App<K> + 'static, N: Network + 'static> ReplicaSpec<K, A, N>
             self.network.clone(),
             progress_msgs,
             progress_msg_buffer_capacity,
-            block_sync_responses,
             algorithm_shutdown_receiver,
             event_publisher,
         );

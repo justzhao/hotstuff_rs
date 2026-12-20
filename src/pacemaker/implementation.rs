@@ -304,8 +304,12 @@ impl<N: Network> Pacemaker<N> {
                     .publish(&self.event_publisher);
 
                     // Check if about to enter a new epoch, and if so then set the timeouts for the new epoch.
+                    
+
                     let next_view = tc.view + 1;
-                    self.update_view(next_view, &validator_set_state)?
+                    if next_view > self.view_info.view {
+                        self.update_view(next_view, &validator_set_state)?;
+                    }
                 }
             }
         }
@@ -425,13 +429,10 @@ impl<N: Network> Pacemaker<N> {
         }
 
         // 3. Update the Pacemaker's `view_info` state.
+        let dead_time= Instant::now()+self.config.max_view_time;
         self.view_info = ViewInfo::new(
             next_view,
-            *self
-                .state
-                .timeouts
-                .get(&next_view)
-                .ok_or(UpdateViewError::GetViewTimeoutError { view: next_view })?,
+            dead_time
         );
 
         // 4. Replace our current `timeout_vote_collectors` with new ones for the view we just entered.
@@ -678,7 +679,10 @@ pub fn select_leader(view: ViewNumber, validator_set: &ValidatorSet) -> Verifyin
     // Total number of validators.
     let n = validator_set.len();
     // Index in the abstract array.
-    let index = view.int() % (p_total.int() as u64);
+
+    let leader_slot = view.int() / 2;
+    let index = leader_slot % (p_total.int() as u64);
+    
     // Max. power among the validators.
     let p_max = validator_set
         .validators_and_powers()

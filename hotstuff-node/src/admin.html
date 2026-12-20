@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HotStuff 节点总览</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      color: #f1f5f9;
+      background: #0f172a;
+      --muted: #b4c1d2;
+      --border: #334155;
+      --panel: #1b2639;
+      --accent: #8ce6ce;
+    }
+
+    body { margin: 0; }
+    main { max-width: 56rem; margin: 0 auto; padding: 3rem 1.25rem; }
+    h1 { margin: 0; font-size: clamp(1.6rem, 5vw, 2.25rem); }
+    h2 { margin: 0 0 1rem; font-size: 1.125rem; }
+    a { color: var(--accent); }
+
+    .header, .details-row {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: .75rem 1.5rem;
+    }
+
+    .live { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem 1rem; }
+    .status { color: var(--muted); }
+    .status::before { content: ""; display: inline-block; width: .55rem; height: .55rem; margin-right: .45rem; border-radius: 50%; background: currentColor; }
+    .status[data-state="online"] { color: var(--accent); }
+    .status[data-state="offline"] { color: #fbbf90; }
+    #last-updated { color: var(--muted); font-size: .875rem; }
+
+    dl { margin: 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+      gap: .75rem;
+      margin: 1.5rem 0 .75rem;
+    }
+    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: .75rem; padding: 1.25rem; }
+    .metric dd { margin-top: .4rem; font-size: clamp(1.25rem, 4vw, 2rem); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .details-row + .details-row { margin-top: .9rem; }
+    .details-row dd { max-width: 100%; overflow-wrap: anywhere; }
+    #peer-id { font-family: ui-monospace, monospace; font-size: .875rem; }
+    .api-link { margin: 1.25rem 0 0; font-size: .875rem; }
+    .block-query { margin-top: .75rem; }
+    .query-form { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+    .query-form label { display: grid; gap: .35rem; }
+    .query-value { flex: 1 1 12rem; min-width: 0; }
+    .query-form :is(input, select, button) {
+      box-sizing: border-box;
+      padding: .55rem .75rem;
+      min-height: 2.5rem;
+      border: 1px solid var(--border);
+      border-radius: .4rem;
+      background: #0f172a;
+      color: inherit;
+      font: inherit;
+    }
+    .query-form input { width: 100%; }
+    .query-form button { color: #0f172a; background: var(--accent); cursor: pointer; }
+    .query-form button:disabled { opacity: .6; cursor: wait; }
+    #block-message { color: var(--muted); }
+    #block-message:empty { margin: 0; }
+    #block-result { margin-top: 1.25rem; border-top: 1px solid var(--border); padding-top: 1rem; }
+    #block-transactions { margin: .75rem 0 0; padding-left: 1.5rem; }
+    #block-transactions li { padding: .65rem 0; overflow-wrap: anywhere; }
+    #block-transactions li + li { border-top: 1px solid var(--border); }
+    #block-transactions dl { margin-top: .35rem; }
+    #block-transactions dt { font-size: .875rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="header">
+      <h1>HotStuff 节点总览</h1>
+      <div class="live">
+        <span id="connection" class="status" role="status">正在连接</span>
+        <span id="last-updated"></span>
+      </div>
+    </header>
+
+    <dl class="metrics">
+      <div class="panel metric"><dt>最高已提交高度</dt><dd id="height">—</dd></div>
+      <div class="panel metric"><dt>当前 View</dt><dd id="view">—</dd></div>
+      <div class="panel metric"><dt>已连接节点数</dt><dd id="peers">—</dd></div>
+    </dl>
+
+    <section class="panel" aria-labelledby="identity-heading">
+      <h2 id="identity-heading">节点信息</h2>
+      <dl>
+        <div class="details-row"><dt>角色</dt><dd id="role">—</dd></div>
+        <div class="details-row"><dt>Peer ID</dt><dd id="peer-id">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel block-query" aria-labelledby="block-heading">
+      <h2 id="block-heading">区块查询</h2>
+      <form id="block-form" class="query-form">
+        <label>查询方式
+          <select id="block-lookup">
+            <option value="height">按高度</option>
+            <option value="hash">按哈希</option>
+          </select>
+        </label>
+        <label class="query-value"><span id="block-input-label">区块高度</span>
+          <input id="block-input" type="text" inputmode="numeric" value="0" required autocomplete="off" spellcheck="false">
+        </label>
+        <button id="block-submit" type="submit">查询</button>
+      </form>
+      <p id="block-message" role="status"></p>
+      <div id="block-result" hidden>
+        <dl>
+          <div class="details-row"><dt>区块高度</dt><dd id="block-height"></dd></div>
+          <div class="details-row"><dt>区块哈希</dt><dd id="block-hash"></dd></div>
+          <div class="details-row"><dt>交易数</dt><dd id="block-transaction-count"></dd></div>
+        </dl>
+        <ol id="block-transactions"></ol>
+      </div>
+    </section>
+
+    <p class="api-link"><a href="/status">查看原始状态 JSON</a></p>
+  </main>
+
+  <script>
+    const connection = document.getElementById("connection");
+    const lastUpdated = document.getElementById("last-updated");
+    const refreshMs = 2000;
+
+    function show(id, value) {
+      document.getElementById(id).textContent = value;
+    }
+
+    function showConnection(state, label) {
+      connection.dataset.state = state;
+      if (connection.textContent !== label) connection.textContent = label;
+    }
+
+    async function refresh() {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), refreshMs);
+
+      try {
+        const response = await fetch("/status", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const status = await response.json();
+        show("height", status.highest_committed_height ?? "尚未提交区块");
+        show("view", status.view);
+        show("peers", status.connected_peers);
+        show("role", status.is_validator ? "验证者" : "Listener");
+        show("peer-id", status.peer_id);
+        lastUpdated.textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN")}`;
+        showConnection("online", "在线");
+      } catch {
+        showConnection("offline", "节点状态不可达");
+      } finally {
+        clearTimeout(timeout);
+        setTimeout(refresh, refreshMs);
+      }
+    }
+
+    const blockForm = document.getElementById("block-form");
+    const blockLookup = document.getElementById("block-lookup");
+    const blockInput = document.getElementById("block-input");
+    const blockSubmit = document.getElementById("block-submit");
+    const blockResult = document.getElementById("block-result");
+    const blockTransactions = document.getElementById("block-transactions");
+
+    blockLookup.addEventListener("change", () => {
+      const byHeight = blockLookup.value === "height";
+      show("block-input-label", byHeight ? "区块高度" : "区块哈希");
+      blockInput.inputMode = byHeight ? "numeric" : "text";
+      blockInput.value = "";
+      blockInput.focus();
+    });
+
+    function renderTransaction(transaction) {
+      const row = document.createElement("li");
+      const isTransfer = transaction.type === "transfer";
+      const type = document.createElement("strong");
+      type.textContent = isTransfer ? "转账" : transaction.type === "increment" ? "计数递增" : transaction.type;
+      const details = document.createElement("dl");
+      const fields = [["交易 ID", transaction.id]];
+
+      if (isTransfer) {
+        fields.push(["发送方", transaction.from], ["接收方", transaction.to], ["金额", transaction.amount]);
+      }
+
+      for (const [label, value] of fields) {
+        const term = document.createElement("dt");
+        const description = document.createElement("dd");
+        term.textContent = label;
+        description.textContent = value;
+        details.append(term, description);
+      }
+
+      row.append(type, details);
+      return row;
+    }
+
+    blockForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (blockSubmit.disabled) return;
+
+      const byHeight = blockLookup.value === "height";
+      const value = blockInput.value.trim();
+      blockResult.hidden = true;
+
+      if (!value || (byHeight && !/^\d+$/.test(value))) {
+        show("block-message", byHeight ? "请输入非负整数高度。" : "请输入区块哈希。");
+        return;
+      }
+
+      const url = byHeight
+        ? `/blocks/${value}`
+        : `/blocks/by-hash?${new URLSearchParams({ hash: value })}`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      blockSubmit.disabled = true;
+      show("block-message", "正在查询区块…");
+
+      try {
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) {
+          if (response.status === 404) show("block-message", "未查到已提交区块。");
+          else if (response.status === 400) show("block-message", "高度或哈希格式无效。");
+          else show("block-message", `区块查询失败（HTTP ${response.status}）。`);
+          return;
+        }
+
+        const block = await response.json();
+        show("block-height", block.height);
+        show("block-hash", block.hash);
+        show("block-transaction-count", block.transactions.length);
+        blockTransactions.replaceChildren(...block.transactions.map(renderTransaction));
+        blockResult.hidden = false;
+        show("block-message", "已找到已提交区块。");
+      } catch {
+        show("block-message", "暂时无法读取区块，请重试。");
+      } finally {
+        clearTimeout(timeout);
+        blockSubmit.disabled = false;
+      }
+    });
+
+    refresh();
+  </script>
+</body>
+</html>

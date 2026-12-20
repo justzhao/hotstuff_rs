@@ -755,6 +755,21 @@ pub enum BlockTreeError {
     /// Unable to find a block with the specific `CryptoHash`, even though an invariant that the block tree
     /// expects to be maintained suggests that the block should exist.
     BlockExpectedButNotFound { block: CryptoHash },
+
+    // 候选链无法连接到最高已提交块
+    SpeculativeChainDoesNotExtendCommitted {
+        newest_block: CryptoHash,
+        highest_committed_block: CryptoHash,
+    },
+
+    NonConsecutiveBlockHeight {
+        expected: BlockHeight,
+        actual: BlockHeight,
+    },
+    ParentBlockMismatch {
+        expected: CryptoHash,
+        actual: CryptoHash,
+    },
 }
 
 impl From<KVGetError> for BlockTreeError {

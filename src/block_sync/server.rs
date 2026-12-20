@@ -33,7 +33,6 @@
 //! broadcasting [`BlockSyncAdvertiseMessage`]s.
 
 use std::{
-    cmp::max,
     sync::mpsc::{Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -120,7 +119,7 @@ impl<N: Network + 'static, K: KVStore> BlockSyncServer<N, K> {
                 let bt_snapshot = self.block_tree_camera.snapshot();
                 let blocks_res = bt_snapshot.blocks_from_height_to_newest(
                     start_height,
-                    max(limit, self.config.request_limit),
+                    limit.min(self.config.request_limit),
                 );
                 let highest_pc_res = bt_snapshot.highest_pc();
 
@@ -143,8 +142,13 @@ impl<N: Network + 'static, K: KVStore> BlockSyncServer<N, K> {
                         })
                         .publish(&self.event_publisher)
                     }
-                    _ => {
-                        // Otherwise, do not send a response.
+                    (blocks_result, highest_pc_result) => {
+                        log::warn!(
+                            "处理拉块请求失败，peer={origin:?}，起始高度={}，请求数量={limit} 区块读取错误={:?}，最高证书读取错误={:?}",
+                            start_height.int(),
+                            blocks_result.err(),
+                            highest_pc_result.err(),
+                        );
                     }
                 }
             }

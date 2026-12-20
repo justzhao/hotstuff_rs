@@ -489,7 +489,7 @@ impl Logger for SendSyncResponseEvent {
 }
 
 // Get a more readable representation of a bytesequence by base64-encoding it and taking the first 7 characters.
-fn first_seven_base64_chars(bytes: &[u8]) -> String {
+pub(crate) fn first_seven_base64_chars(bytes: &[u8]) -> String {
     let encoded = STANDARD_NO_PAD.encode(bytes);
     if encoded.len() > 7 {
         encoded[0..7].to_string()

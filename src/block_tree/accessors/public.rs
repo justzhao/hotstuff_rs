@@ -48,6 +48,10 @@ impl<S: KVGet> BlockTreeSnapshot<S> {
         height: BlockHeight,
         limit: u32,
     ) -> Result<Vec<Block>, BlockTreeError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        
         let mut res = Vec::with_capacity(limit as usize);
 
         // Get committed blocks starting from the specified height.
@@ -68,8 +72,31 @@ impl<S: KVGet> BlockTreeSnapshot<S> {
         // Get speculative blocks.
         let speculative_blocks = self.blocks_from_newest_to_committed()?.into_iter().rev();
         for block in speculative_blocks {
-            res.push(block);
 
+            if block.height < cursor {
+               continue;
+            }
+
+             // 检查区块高度是否连续
+            if block.height > cursor {
+                return Err(BlockTreeError::NonConsecutiveBlockHeight {
+                    expected: cursor,
+                    actual: block.height,
+                });
+            }
+
+            // 检查父块哈希
+            if let Some(previous_block) = res.last() {
+                if block.justify.block != previous_block.hash {
+                    return Err(BlockTreeError::ParentBlockMismatch {
+                        expected: previous_block.hash,
+                        actual: block.justify.block,
+                    });
+                }
+            }
+
+            res.push(block);
+            cursor += 1;
             if res.len() == limit as usize {
                 break;
             }
@@ -85,24 +112,34 @@ impl<S: KVGet> BlockTreeSnapshot<S> {
     fn blocks_from_newest_to_committed(&self) -> Result<Vec<Block>, BlockTreeError> {
         let mut res = Vec::new();
         if let Some(newest_block) = self.0.newest_block()? {
+
+            let highest_committed_block = self.0.highest_committed_block()?;
             let mut cursor = newest_block;
             loop {
+                  // 已经回溯到最高已提交块，结束查找
+                if Some(cursor) == highest_committed_block {
+                    break;
+                }
+
                 let block =
                     self.0
                         .block(&cursor)?
                         .ok_or(BlockTreeError::BlockExpectedButNotFound {
                             block: cursor.clone(),
                         })?;
+
                 let block_justify = block.justify.clone();
                 res.push(block);
-
-                if let Some(highest_committed_block) = self.0.highest_committed_block()? {
-                    if block_justify.block == highest_committed_block {
-                        break;
-                    }
-                }
-
                 if block_justify == PhaseCertificate::genesis_pc() {
+                    // 本地已有已提交块，却始终没有找到它
+                    if let Some(committed_hash) = highest_committed_block {
+                    return Err(
+                        BlockTreeError::SpeculativeChainDoesNotExtendCommitted {
+                            newest_block,
+                            highest_committed_block: committed_hash,
+                        },
+                    );
+                    }
                     break;
                 }
 

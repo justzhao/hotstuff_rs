@@ -26,5 +26,7 @@ libp2p = { version = "0.56", features = [
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time","sync"] }
 futures = "0.3"
 borsh = "0.10"
+axum = "0.8"
+log = { version = "0.4", features = ["std"] }
 [dev-dependencies]
 tempfile = "3"

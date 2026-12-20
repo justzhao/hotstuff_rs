@@ -535,6 +535,16 @@ pub(crate) fn block_to_commit<K: KVStore>(
             if commit_rule_satisfied && not_committed_yet {
                 Ok(Some(grandparent_justify.block))
             } else {
+                if not_committed_yet {
+                    log::info!(
+                        target: "hotstuff_block_rs::logging",
+                        "CommitDeferred, reason=nonconsecutive_views, views={}/{}/{}, block={}",
+                        grandparent_justify.view,
+                        parent_justify.view,
+                        justify.view,
+                        crate::logging::first_seven_base64_chars(&grandparent_justify.block.bytes()),
+                    );
+                }
                 Ok(None)
             }
         }

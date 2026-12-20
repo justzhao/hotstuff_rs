@@ -75,11 +75,11 @@ use std::{
 
 use ed25519_dalek::VerifyingKey;
 use rand::seq::IteratorRandom;
-
 use crate::{
+    hotstuff::types::PhaseCertificate,
     app::{App, ValidateBlockRequest, ValidateBlockResponse},
     block_sync::messages::{
-        AdvertiseBlock, AdvertisePC, BlockSyncAdvertiseMessage, BlockSyncRequest,
+        AdvertiseBlock, AdvertisePC, BlockSyncAdvertiseMessage, BlockSyncRequest,BlockSyncResponse,
     },
     block_tree::{
         accessors::internal::{BlockTreeError, BlockTreeSingleton},
@@ -94,39 +94,165 @@ use crate::{
     },
     types::{
         block::Block,
-        data_types::{BlockHeight, ChainID, ViewNumber},
+        data_types::{BlockHeight, ChainID, CryptoHash, ViewNumber},
         signed_messages::{Certificate, SignedMessage},
         update_sets::ValidatorSetUpdates,
         validator_set::ValidatorSetUpdatesStatus,
     },
 };
 
+// 暂停主动拉块，用于排查多节点共识提交。
+const BLOCK_SYNC_REQUESTS_ENABLED: bool = true;
+
+struct PendingPage {
+    blocks: VecDeque<Block>,
+    highest_pc: PhaseCertificate,
+    last_height: BlockHeight,
+    last_hash: CryptoHash,
+}
+
+struct SyncProgress {
+    peer: VerifyingKey,
+    advertised_height: BlockHeight,
+    next_height: BlockHeight,
+    expected_parent_hash: Option<CryptoHash>,
+    blocks_synced: u64,
+}
+
 pub(crate) struct BlockSyncClient<N: Network> {
     config: BlockSyncClientConfiguration,
-    receiver: BlockSyncClientStub,
+
     sender: SenderHandle<N>,
     validator_set_update_handle: ValidatorSetUpdateHandle<N>,
     block_sync_client_state: BlockSyncClientState,
     event_publisher: Option<Sender<Event>>,
+    pending_page: Option<PendingPage>,
+    sync_progress: Option<SyncProgress>,
+
+    response_deadline: Option<Instant>,
+
+   
 }
 
 impl<N: Network> BlockSyncClient<N> {
     /// Create a new instance of the [BlockSyncClient].
     pub(crate) fn new(
         config: BlockSyncClientConfiguration,
-        receiver: BlockSyncClientStub,
         sender: SenderHandle<N>,
         validator_set_update_handle: ValidatorSetUpdateHandle<N>,
         event_publisher: Option<Sender<Event>>,
+        
     ) -> Self {
         Self {
             config,
-            receiver,
             sender,
             validator_set_update_handle,
             block_sync_client_state: BlockSyncClientState::initialize(),
             event_publisher,
+            pending_page: None,
+            sync_progress: None,
+            
+            response_deadline: None,
         }
+    }
+
+    pub(crate) fn on_sync_response<K: KVStore>(
+        &mut self,
+        origin: &VerifyingKey,
+        response: BlockSyncResponse,
+        block_tree: &BlockTreeSingleton<K>,
+    ) -> Result<(), BlockSyncClientError> {
+        // 只接收当前正在等待的对端的响应。
+        if self.response_deadline.is_none()
+            || !self.sync_progress.as_ref().is_some_and(|p| p.peer == *origin)
+        {
+            return Ok(());
+        }
+    
+        self.response_deadline = None;
+        let progress = self.sync_progress.take().expect("应有正在进行的同步");
+    
+        // 空页表示对端这次没有返回任何块。
+        let Some(last_block) = response.blocks.last() else {
+            if progress.advertised_height.int() != 0
+                && progress.next_height <= progress.advertised_height
+            {
+                self.block_sync_client_state.blacklist_sync_server(
+                    progress.peer,
+                    self.config.blacklist_expiry_time,
+                );
+            }
+    
+            Event::EndSync(EndSyncEvent {
+                timestamp: SystemTime::now(),
+                peer: progress.peer,
+                blocks_synced: progress.blocks_synced,
+            })
+            .publish(&self.event_publisher);
+    
+            return Ok(());
+        };
+    
+        // 后面会移动 response.blocks，先保存页尾信息。
+        let last_height = last_block.height;
+        let last_hash = last_block.hash;
+        let first_block = &response.blocks[0];
+    
+        let first_parent_matches = match progress.expected_parent_hash {
+            Some(hash) => first_block.justify.block == hash,
+            None => first_block.justify.is_genesis_pc(),
+        };
+    
+        let heights_are_contiguous = response.blocks.iter().enumerate().all(|(offset, block)| {
+            progress.next_height.int().checked_add(offset as u64) == Some(block.height.int())
+        });
+    
+        let parents_match = response.blocks.windows(2).all(|pair| {
+            let parent = &pair[0];
+            let child = &pair[1];
+            child.justify.block == parent.hash
+        });
+    
+        if !first_parent_matches || !heights_are_contiguous || !parents_match {
+            Event::EndSync(EndSyncEvent {
+                timestamp: SystemTime::now(),
+                peer: progress.peer,
+                blocks_synced: progress.blocks_synced,
+            })
+            .publish(&self.event_publisher);
+    
+            return Ok(());
+        }
+    
+        self.pending_page = Some(PendingPage {
+            blocks: response
+                .blocks
+                .into_iter()
+                .skip_while(|block| block_tree.contains(&block.hash))
+                .collect(),
+            highest_pc: response.highest_pc,
+            last_height,
+            last_hash,
+        });
+    
+        self.sync_progress = Some(progress);
+        Ok(())
+    }
+
+    pub(crate) fn wait_until(&self, view_deadline: Instant) -> Option<Instant> {
+        if self.pending_page.is_some() {
+            return None;
+        }
+    
+        if let Some(response_deadline) = self.response_deadline {
+            return Some(view_deadline.min(response_deadline));
+        }
+    
+        if self.sync_progress.is_some() {
+            return None;
+        }
+    
+        Some(view_deadline)
     }
 
     /// Process a received [`BlockSyncAdvertiseMessage`].
@@ -135,45 +261,92 @@ impl<N: Network> BlockSyncClient<N> {
         msg: BlockSyncAdvertiseMessage,
         origin: &VerifyingKey,
         block_tree: &mut BlockTreeSingleton<K>,
-        app: &mut impl App<K>,
+       
     ) -> Result<(), BlockSyncClientError> {
         match msg {
             BlockSyncAdvertiseMessage::AdvertiseBlock(advertise_block) => {
                 self.on_receive_advertise_block(advertise_block, origin, block_tree)
             }
             BlockSyncAdvertiseMessage::AdvertisePC(advertise_pc) => {
-                self.on_receive_advertise_pc(advertise_pc, origin, block_tree, app)
+                self.on_receive_advertise_pc(advertise_pc, origin, block_tree)
             }
         }
     }
 
     /// Update the [`BlockSyncClient`]'s internal state, and possibly trigger sync on reaching sync trigger
     /// timeout.
+    
+
     pub(crate) fn tick<K: KVStore>(
         &mut self,
         block_tree: &mut BlockTreeSingleton<K>,
         app: &mut impl App<K>,
     ) -> Result<(), BlockSyncClientError> {
-        // 1. Check if any blacklistings have expired, and if so remove the expired blacklistings
-        //    from the blacklist.
         self.block_sync_client_state
             .remove_expired_blacklisted_servers();
-
-        // 2. Update highest_pc_view if needed.
+    
         let highest_pc_view = block_tree.highest_pc()?.view;
         if highest_pc_view > self.block_sync_client_state.highest_pc_view {
             self.block_sync_client_state.highest_pc_view = highest_pc_view;
             self.block_sync_client_state.last_progress_or_sync_time = Instant::now();
         }
-
-        // 3. Check if sync should be triggered due to timeout, and if yes then trigger sync.
+    
+        if let Some(mut progress) = self.sync_progress.take() {
+            if self.pending_page.is_some() {
+                // 每次 tick 只调用一次，最多应用一个块。
+                if self.apply_pending_step(&mut progress, block_tree, app)? {
+                    self.sync_progress = Some(progress);
+                }
+            } else if let Some(deadline) = self.response_deadline {
+                if Instant::now() < deadline {
+                    // 请求还在路上，保存进度，把执行机会交回主循环。
+                    self.sync_progress = Some(progress);
+                } else {
+                    self.response_deadline = None;
+    
+                    if progress.advertised_height.int() != 0
+                        && progress.next_height <= progress.advertised_height
+                    {
+                        self.block_sync_client_state.blacklist_sync_server(
+                            progress.peer,
+                            self.config.blacklist_expiry_time,
+                        );
+                    }
+    
+                    Event::EndSync(EndSyncEvent {
+                        timestamp: SystemTime::now(),
+                        peer: progress.peer,
+                        blocks_synced: progress.blocks_synced,
+                    })
+                    .publish(&self.event_publisher);
+                }
+            } else {
+                let request = BlockSyncRequest {
+                    chain_id: self.config.chain_id,
+                    start_height: progress.next_height,
+                    limit: self.config.request_limit,
+                };
+    
+                self.response_deadline = Some(Instant::now() + self.config.response_timeout);
+                self.sender.send(progress.peer, request);
+                self.sync_progress = Some(progress);
+            }
+    
+            if self.sync_progress.is_none() {
+                self.block_sync_client_state.last_progress_or_sync_time = Instant::now();
+            }
+    
+            return Ok(());
+        }
+    
+        // 当前没有同步任务，沿用原来的超时触发逻辑。
         if Instant::now() - self.block_sync_client_state.last_progress_or_sync_time
             >= self.config.block_sync_trigger_timeout
         {
-            self.sync(block_tree, app)?;
+            self.sync(block_tree)?;
             self.block_sync_client_state.last_progress_or_sync_time = Instant::now();
-        };
-
+        }
+    
         Ok(())
     }
 
@@ -220,7 +393,6 @@ impl<N: Network> BlockSyncClient<N> {
         advertise_pc: AdvertisePC,
         origin: &VerifyingKey,
         block_tree: &mut BlockTreeSingleton<K>,
-        app: &mut impl App<K>,
     ) -> Result<(), BlockSyncClientError> {
         let highest_view_entered = block_tree.highest_view_entered()?;
 
@@ -244,7 +416,7 @@ impl<N: Network> BlockSyncClient<N> {
         if view_difference >= self.config.block_sync_trigger_min_view_difference
             && advertise_pc.highest_pc.is_correct(block_tree)?
         {
-            self.sync(block_tree, app)?;
+            self.sync(block_tree)?;
             self.block_sync_client_state.last_progress_or_sync_time = Instant::now();
         };
 
@@ -255,18 +427,69 @@ impl<N: Network> BlockSyncClient<N> {
     fn sync<K: KVStore>(
         &mut self,
         block_tree: &mut BlockTreeSingleton<K>,
-        app: &mut impl App<K>,
     ) -> Result<(), BlockSyncClientError> {
+        if !BLOCK_SYNC_REQUESTS_ENABLED || self.sync_progress.is_some(){
+            return Ok(());
+        }
+
         let highest_committed_block_height = block_tree.highest_committed_block_height()?;
         if let Some(peer) = self
             .block_sync_client_state
             .random_sync_server(&highest_committed_block_height)
         {
-            self.sync_with(&peer, block_tree, app)
+            self.sync_with(&peer, block_tree)
         } else {
             Ok(())
         }
     }
+
+    fn apply_sync_block<K: KVStore>(
+        &mut self,
+        block: &Block,
+        block_tree: &mut BlockTreeSingleton<K>,
+        app: &mut impl App<K>,
+    ) -> Result<bool, BlockSyncClientError> {
+        if !block.is_correct(block_tree)?
+            || !safe_block(block, block_tree, self.config.chain_id)?
+        {
+            return Ok(false);
+        }
+    
+        let parent = if block.justify.is_genesis_pc() {
+            None
+        } else {
+            Some(&block.justify.block)
+        };
+    
+        let request = ValidateBlockRequest::new(block, block_tree.app_view(parent)?);
+        let ValidateBlockResponse::Valid {
+            app_state_updates,
+            validator_set_updates,
+        } = app.validate_block_for_sync(request)
+        else {
+            return Ok(false);
+        };
+    
+        block_tree.insert(
+            block,
+            app_state_updates.as_ref(),
+            validator_set_updates.as_ref(),
+        )?;
+    
+        Event::InsertBlock(InsertBlockEvent {
+            timestamp: SystemTime::now(),
+            block: block.clone(),
+        })
+        .publish(&self.event_publisher);
+    
+        let validator_updates = block_tree.update(&block.justify, &self.event_publisher)?;
+        if let Some(updates) = validator_updates {
+            self.validator_set_update_handle.update_validator_set(updates);
+        }
+    
+        Ok(true)
+    }
+
 
     /// Sync with a given peer. This involves possibly multiple iterations of:
     /// 1. Sending a sync request to the peer for a given number of blocks,
@@ -281,173 +504,113 @@ impl<N: Network> BlockSyncClient<N> {
     fn sync_with<K: KVStore>(
         &mut self,
         peer: &VerifyingKey,
-        block_tree: &mut BlockTreeSingleton<K>,
-        app: &mut impl App<K>,
+        block_tree: &mut BlockTreeSingleton<K>
     ) -> Result<(), BlockSyncClientError> {
+
+
+        
         Event::StartSync(StartSyncEvent {
             timestamp: SystemTime::now(),
             peer: peer.clone(),
         })
         .publish(&self.event_publisher);
 
-        let mut blocks_synced = 0;
-        let init_highest_committed_block_height =
-            match block_tree.highest_committed_block_height()? {
-                Some(height) => height,
-                None => BlockHeight::new(0),
-            };
+  
+        let advertised_height = *self
+            .block_sync_client_state
+            .available_sync_servers
+            .get(peer)
+            .expect("同步对端应已登记");
 
-        loop {
-            let request = BlockSyncRequest {
-                chain_id: self.config.chain_id,
-                start_height: if let Some(height) = block_tree.highest_committed_block_height()? {
-                    height + 1
-                } else {
-                    BlockHeight::new(0)
-                },
-                limit: self.config.request_limit,
-            };
-            self.sender.send(*peer, request);
+        let  next_height = match block_tree.highest_committed_block_height()? {
+            Some(height) => height + 1,
+            None => BlockHeight::new(0),
+        };
 
-            match self
-                .receiver
-                .recv_response(*peer, Instant::now() + self.config.response_timeout)
-            {
-                Ok(response) => {
-                    let new_blocks: Vec<Block> = response
-                        .blocks
-                        .into_iter()
-                        .skip_while(|block| block_tree.contains(&block.hash))
-                        .collect();
-                    if new_blocks.is_empty() {
-                        // Check if the server's commitment to providing blocks at least up to a given height was observed.
-                        // If not, blacklist the server.
-                        let min_blocks_expected = *self
-                            .block_sync_client_state
-                            .available_sync_servers
-                            .get(peer)
-                            .unwrap()
-                            - init_highest_committed_block_height;
 
-                        if blocks_synced < min_blocks_expected {
-                            self.block_sync_client_state.blacklist_sync_server(
-                                peer.clone(),
-                                self.config.blacklist_expiry_time,
-                            )
-                        }
+        self.sync_progress = Some(SyncProgress {
+            peer: *peer,
+            advertised_height,
+            next_height,
+            expected_parent_hash: block_tree.highest_committed_block()?,
+            blocks_synced: 0,
+        });
+        
+    
 
-                        Event::EndSync(EndSyncEvent {
-                            timestamp: SystemTime::now(),
-                            peer: *peer,
-                            blocks_synced,
-                        })
-                        .publish(&self.event_publisher);
-                        return Ok(());
-                    }
+        
+        Ok(())
+    }
 
-                    for block in new_blocks {
-                        if !block.is_correct(block_tree)?
-                            || !safe_block(&block, block_tree, self.config.chain_id)?
-                        {
-                            // Blacklist the sync server.
-                            self.block_sync_client_state.blacklist_sync_server(
-                                peer.clone(),
-                                self.config.blacklist_expiry_time,
-                            );
-                            Event::EndSync(EndSyncEvent {
-                                timestamp: SystemTime::now(),
-                                peer: *peer,
-                                blocks_synced,
-                            })
-                            .publish(&self.event_publisher);
-                            return Ok(());
-                        }
+  
 
-                        let parent_block = if block.justify.is_genesis_pc() {
-                            None
-                        } else {
-                            Some(&block.justify.block)
-                        };
+    fn apply_pending_step<K: KVStore>(
+        &mut self,
+        progress: &mut SyncProgress,
+        block_tree: &mut BlockTreeSingleton<K>,
+        app: &mut impl App<K>,
+    ) -> Result<bool, BlockSyncClientError> {
+        let page = self.pending_page.as_mut().expect("应有待处理的同步页");
+    
+        if let Some(block) = page.blocks.pop_front() {
 
-                        let validate_block_request =
-                            ValidateBlockRequest::new(&block, block_tree.app_view(parent_block)?);
 
-                        if let ValidateBlockResponse::Valid {
-                            app_state_updates,
-                            validator_set_updates,
-                        } = app.validate_block_for_sync(validate_block_request)
-                        {
-                            // 1. Insert the block into the block tree.
-                            block_tree.insert(
-                                &block,
-                                app_state_updates.as_ref(),
-                                validator_set_updates.as_ref(),
-                            )?;
-                            Event::InsertBlock(InsertBlockEvent {
-                                timestamp: SystemTime::now(),
-                                block: block.clone(),
-                            })
-                            .publish(&self.event_publisher);
-
-                            // 2. Trigger block tree updates: update highest PC, lock, commit.
-                            let committed_validator_set_updates =
-                                block_tree.update(&block.justify, &self.event_publisher)?;
-
-                            if let Some(vs_updates) = committed_validator_set_updates {
-                                self.validator_set_update_handle
-                                    .update_validator_set(vs_updates)
-                            }
-
-                            blocks_synced += 1;
-                        } else {
-                            // Blacklist the sync server.
-                            self.block_sync_client_state.blacklist_sync_server(
-                                peer.clone(),
-                                self.config.blacklist_expiry_time,
-                            );
-                            Event::EndSync(EndSyncEvent {
-                                timestamp: SystemTime::now(),
-                                peer: *peer,
-                                blocks_synced,
-                            })
-                            .publish(&self.event_publisher);
-                            return Ok(());
-                        }
-
-                        if response.highest_pc.is_correct(block_tree)?
-                            && safe_pc(&response.highest_pc, block_tree, self.config.chain_id)?
-                        {
-                            block_tree.update(&response.highest_pc, &self.event_publisher)?;
-                        }
-                    }
-                }
-                Err(BlockSyncResponseReceiveError::Disconnected)
-                | Err(BlockSyncResponseReceiveError::Timeout) => {
-                    // Check if the server's commitment to providing blocks at least up to a given height was observed.
-                    // If not, blacklist the server.
-                    let min_blocks_expected = *self
-                        .block_sync_client_state
-                        .available_sync_servers
-                        .get(peer)
-                        .unwrap()
-                        - init_highest_committed_block_height;
-
-                    if blocks_synced < min_blocks_expected {
-                        self.block_sync_client_state
-                            .blacklist_sync_server(peer.clone(), self.config.blacklist_expiry_time)
-                    }
-
+            if let Some(committed) = block_tree.block_at_height(block.height)? {
+                if committed != block.hash {
+                    self.pending_page = None;
                     Event::EndSync(EndSyncEvent {
                         timestamp: SystemTime::now(),
-                        peer: *peer,
-                        blocks_synced,
+                        peer: progress.peer,
+                        blocks_synced: progress.blocks_synced,
                     })
                     .publish(&self.event_publisher);
-                    return Ok(());
+                    return Ok(false);
                 }
+                return Ok(true);
+            }
+            
+            if block_tree.contains(&block.hash) {
+                return Ok(true);
+            }
+
+            if !self.apply_sync_block(&block, block_tree, app)? {
+                self.block_sync_client_state.blacklist_sync_server(
+                    progress.peer,
+                    self.config.blacklist_expiry_time,
+                );
+    
+                Event::EndSync(EndSyncEvent {
+                    timestamp: SystemTime::now(),
+                    peer: progress.peer,
+                    blocks_synced: progress.blocks_synced,
+                })
+                .publish(&self.event_publisher);
+    
+                self.pending_page = None;
+                return Ok(false);
+            }
+    
+            progress.blocks_synced += 1;
+            return Ok(true);
+        }
+    
+        // 队列已经取空，现在才处理页尾证书和翻页位置。
+        let page = self.pending_page.take().expect("应有待收尾的同步页");
+    
+        if page.highest_pc.is_correct(block_tree)?
+            && safe_pc(&page.highest_pc, block_tree, self.config.chain_id)?
+        {
+            let updates = block_tree.update(&page.highest_pc, &self.event_publisher)?;
+            if let Some(updates) = updates {
+                self.validator_set_update_handle.update_validator_set(updates);
             }
         }
+    
+        progress.next_height = page.last_height + 1;
+        progress.expected_parent_hash = Some(page.last_hash);
+        Ok(true)
     }
+
 }
 
 /// Configuration parameters that define the behaviour of the [`BlockSyncClient`]. These should not

@@ -93,12 +93,12 @@ impl Network for NetworkHandle {
 
      fn send(&mut self, peer: VerifyingKey, message: Message) {
         if let Err(error) = self.outgoing_tx.try_send(Outgoing::Send { peer, message }) {
-            eprintln!("单发消息未能入队：{error}");
+            log::warn!("单发消息未能入队：{error}");
         }
     }
      fn broadcast(&mut self, message: Message) {
         if let Err(error) = self.outgoing_tx.try_send(Outgoing::Broadcast(message)) {
-            eprintln!("广播消息未能入队：{error}");
+            log::warn!("广播消息未能入队：{error}");
         }
     }
 
@@ -195,6 +195,7 @@ pub(crate) struct NetworkRunner {
     outgoing_rx: mpsc::Receiver<Outgoing>,
     validator_rx: watch::Receiver<ValidatorSet>,
     network_handle: NetworkHandle,
+    peer_count_tx: watch::Sender<usize>,
 }
 pub(crate) fn prepare(
     identity: identity::Keypair,
@@ -207,6 +208,8 @@ pub(crate) fn prepare(
 
     let handle = NetworkHandle::new(outgoing_tx, incoming_rx, validator_tx);
 
+    let (peer_count_tx, _) = watch::channel(0_usize);
+
     let runner = NetworkRunner {
         identity,
         listen,
@@ -215,6 +218,7 @@ pub(crate) fn prepare(
         outgoing_rx,
         validator_rx,
         network_handle: handle.clone(),
+        peer_count_tx
     };
 
     (handle, runner)
@@ -230,6 +234,7 @@ impl NetworkRunner {
             mut outgoing_rx,
             mut validator_rx,
             mut network_handle,
+            peer_count_tx
         } = self;
 
 
@@ -293,7 +298,7 @@ impl NetworkRunner {
                         let peer_id = peer_id_from_public_key(public_key)?;
                 
                         if peer_id != local_peer_id && !peer_keys.contains_key(&peer_id) {
-                            eprintln!("验证者 {peer_id} 缺少静态 peer 地址");
+                            log::warn!("验证者 {peer_id} 缺少静态 peer 地址");
                         }
                     }
                 }
@@ -307,6 +312,12 @@ impl NetworkRunner {
                 }
                 
                 event = swarm.select_next_some() => {
+                    let connections_changed = matches!(
+                        &event,
+                        SwarmEvent::ConnectionEstablished { .. }
+                            | SwarmEvent::ConnectionClosed { .. }
+                    );
+
                     handle_swarm_event(
                         &mut swarm,
                         event,
@@ -314,16 +325,24 @@ impl NetworkRunner {
                         &incoming_tx,
                         &mut network_handle,
                     )?;
+                    if connections_changed {
+                        peer_count_tx.send_replace(swarm.connected_peers().count());
+                    }
                 }
 
                 
                 result = tokio::signal::ctrl_c() => {
                     result?;
-                    println!("正在退出网络");
+                    log::info!("正在退出网络");
                     return Ok(());
                 }
             }
         }
+    }
+
+
+    pub(crate) fn peer_count_receiver(&self) -> watch::Receiver<usize> {
+        self.peer_count_tx.subscribe()
     }
 }
 
@@ -343,13 +362,13 @@ fn handle_outgoing(
 
             if peer == local_public_key {
                 if let Err(error) = incoming_tx.try_send((local_public_key, message)) {
-                    eprintln!("发给本机的消息未能入队：{error}");
+                    log::warn!("发给本机的消息未能入队：{error}");
                 }
                 return Ok(());
             }
 
             if !swarm.is_connected(&peer_id) {
-                eprintln!("节点 {peer_id} 尚未连接，本条消息未发送");
+                log::warn!("节点 {peer_id} 尚未连接，本条消息未发送");
                 return  Ok(());
             }
 
@@ -358,9 +377,9 @@ fn handle_outgoing(
         Outgoing::Broadcast(message) => {
 
             if let Err(error) = incoming_tx.try_send((local_public_key, message.clone())) {
-                eprintln!("广播消息未能投递给本机：{error}");
+                log::warn!("广播消息未能投递给本机：{error}");
             }
-            
+
             let targets: Vec<_> = swarm.connected_peers()
                 .filter(|id| peer_keys.contains_key(*id))
                 .copied()
@@ -380,7 +399,7 @@ fn handle_outgoing(
                 swarm.behaviour_mut().messages.send_request(&peer_id, payload.clone());
             }
         }
-        Err(error) => eprintln!("无法编码出站消息：{error}"),
+        Err(error) => log::warn!("无法编码出站消息：{error}"),
     }
     Ok(())
 }
@@ -402,9 +421,9 @@ fn retry_disconnected(
             .build();
 
         match swarm.dial(dial) {
-            Ok(()) => println!("开始连接 {peer_id}，地址 {address}"),
+            Ok(()) => log::info!("开始连接 {peer_id}，地址 {address}"),
             Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
-            Err(error) => eprintln!("无法发起连接 {peer_id}：{error}"),
+            Err(error) => log::warn!("无法发起连接 {peer_id}：{error}"),
         }
     }
 }
@@ -421,28 +440,16 @@ fn handle_swarm_event(
     // 的整个 `match event { ... }` 搬到这里。
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
-                println!("libp2p 正在监听：{address}");
+                log::info!("libp2p 正在监听：{address}");
             }
             SwarmEvent::ConnectionEstablished { peer_id,num_established, .. } => {
-                println!("节点已连接：{peer_id}");
-
-                if num_established.get() == 1 {
-                    if let Some(public_key) = peer_keys.get(&peer_id) {
-                        let message = Message::from(BlockSyncRequest {
-                            chain_id: ChainID::new(1),
-                            start_height: BlockHeight::new(1),
-                            limit: 1,
-                        });
-            
-                        network_handle.send(*public_key, message);
-                    }
-                }
+                log::info!("节点已连接：{peer_id}");
             }
             SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
-                println!("连接关闭：{peer_id}，原因：{cause:?}");
+                log::info!("连接关闭：{peer_id}，原因：{cause:?}");
             }
             SwarmEvent::Behaviour(NodeBehaviourEvent::Ping(event)) => {
-                println!("Ping 事件：{event:?}");
+                log::info!("Ping 事件：{event:?}");
             }
             SwarmEvent::Behaviour(NodeBehaviourEvent::Messages(event)) => {
                 match event {
@@ -455,18 +462,18 @@ fn handle_swarm_event(
                                             match incoming_tx.try_send((*public_key, message)) {
                                                 Ok(()) => true,
                                                 Err(error) => {
-                                                    eprintln!("无法将 {peer} 的消息放入接收队列：{error}");
+                                                    log::warn!("无法将 {peer} 的消息放入接收队列：{error}");
                                                     false
                                                 }
                                             }
                                         }
                                         Err(error) => {
-                                            eprintln!("解码 {peer} 的消息失败：{error}");
+                                            log::warn!("解码 {peer} 的消息失败：{error}");
                                             false
                                         }
                                     },
                                     None => {
-                                        eprintln!("忽略未配置 peer {peer} 发来的消息");
+                                        log::warn!("忽略未配置 peer {peer} 发来的消息");
                                         false
                                     }
                                 };
@@ -475,22 +482,25 @@ fn handle_swarm_event(
                                     .send_response(channel, accepted)
                                     .is_err()
                                 {
-                                    eprintln!("无法向 {peer} 返回确认");
+                                    log::warn!("无法向 {peer} 返回确认");
                                 }
                             }
                             request_response::Message::Response { response, .. } => {
-                                println!("{peer} 确认解码结果：{response}");
+                                if !response {
+                                    log::warn!("{peer} 未接受消息");
+                                }
                             }
                         }
                     }
-                    other => eprintln!("消息协议事件：{other:?}"),
+                    request_response::Event::ResponseSent { .. } => {}
+                    other => log::warn!("消息协议事件：{other:?}"),
                 }
             }
             SwarmEvent::ListenerError { error, .. } => {
                 return Err(error.into());
             }
             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-                eprintln!("连接失败 {peer_id:?}：{error}");
+                log::warn!("连接失败 {peer_id:?}：{error}");
             }
             _ => {}
         }

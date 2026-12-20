@@ -595,9 +595,25 @@ impl<N: Network> HotStuff<N> {
                 .publish(&self.event_publisher);
 
                 // If the newly collected PC is not correct or not safe, then ignore it and return.
-                if !new_pc.is_correct(block_tree)?
-                    || !safe_pc(&new_pc, block_tree, self.config.chain_id)?
-                {
+                let is_correct = new_pc.is_correct(block_tree)?;
+                if !is_correct || !safe_pc(&new_pc, block_tree, self.config.chain_id)? {
+                    if log::log_enabled!(target: "hotstuff_block_rs::logging", log::Level::Info) {
+                        let reason = if !is_correct {
+                            "incorrect_certificate"
+                        } else if !block_tree.contains(&new_pc.block) {
+                            "missing_block"
+                        } else {
+                            "unsafe_certificate"
+                        };
+                        log::info!(
+                            target: "hotstuff_block_rs::logging",
+                            "RejectPC, view={}, phase={:?}, block={}, reason={}",
+                            new_pc.view,
+                            new_pc.phase,
+                            crate::logging::first_seven_base64_chars(&new_pc.block.bytes()),
+                            reason,
+                        );
+                    }
                     return Ok(());
                 }
 
